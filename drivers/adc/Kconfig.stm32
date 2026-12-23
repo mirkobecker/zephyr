@@ -61,6 +61,9 @@ config ADC_STM32_DMA
 	help
 	  Enable the ADC DMA mode for ADC instances
 	  that enable dma channels in their device tree node.
+	  A sequence with extra samplings, a zero interval and no
+	  callback is acquired by a single DMA transfer with the ADC in
+	  continuous mode, without gaps between samplings.
 
 config ADC_STM32_INJECTED_CHANNELS
 	def_bool y

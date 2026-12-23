@@ -342,6 +342,8 @@ struct adc_sub_stm32_data {
 
 #ifdef CONFIG_ADC_STM32_DMA
 	volatile int dma_error;
+	/* All samplings of the sequence are acquired by a single DMA transfer */
+	bool dma_burst;
 	struct stream dma;
 #endif
 #ifdef CONFIG_ADC_STREAM
@@ -727,8 +729,87 @@ __maybe_unused static void adc_stm32_disable_dma_transfer(ADC_TypeDef *adc)
 #endif
 }
 
-static int adc_stm32_dma_start(const struct device *dev,
-			       void *buffer, size_t channel_count)
+static void adc_stm32_set_continuous(ADC_TypeDef *adc, bool continuous)
+{
+	uint32_t mode = continuous ? LL_ADC_REG_CONV_CONTINUOUS : LL_ADC_REG_CONV_SINGLE;
+
+	/* On F1, writing CR2 with ADON set and no other bit change starts a conversion */
+	if (LL_ADC_REG_GetContinuousMode(adc) != mode) {
+		LL_ADC_REG_SetContinuousMode(adc, mode);
+	}
+}
+
+/*
+ * A sequence without interval and callback is acquired as one DMA transfer covering all
+ * samplings, with the ADC in continuous mode, so that no gap appears between samplings.
+ */
+static bool adc_stm32_dma_burst_possible(const struct device *dev,
+					 const struct adc_sequence *sequence, uint8_t channel_count)
+{
+	const struct adc_sub_stm32_data *data = dev->data;
+	const struct adc_sequence_options *options = sequence->options;
+	size_t size;
+
+	if (IS_ENABLED(CONFIG_ADC_STREAM) || (options == NULL) || (options->interval_us != 0U) ||
+	    (options->callback != NULL) || (options->extra_samplings == 0U)) {
+		return false;
+	}
+
+#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc) || DT_HAS_COMPAT_STATUS_OKAY(st_stm32f4_adc)
+	/* Stopping the burst powers the ADC down, which would abort an injected conversion */
+	if (IS_ENABLED(CONFIG_ADC_STM32_INJECTED_CHANNELS)) {
+		return false;
+	}
+#endif
+
+	size = (1U + (size_t)options->extra_samplings) * channel_count *
+	       data->dma.dma_cfg.source_data_size;
+
+	/* Larger sequences fall back to one DMA transfer per sampling */
+	return size <= UINT16_MAX;
+}
+
+static void adc_stm32_dma_burst_stop(ADC_TypeDef *adc)
+{
+#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc) || DT_HAS_COMPAT_STATUS_OKAY(st_stm32f4_adc)
+	/*
+	 * There is no stop command: once CONT is cleared, the ongoing sequence still completes
+	 * after the end of the transfer. Its data could then be transferred by the next DMA
+	 * transfer (F1), or it could set the overrun flag after the next read has cleared it,
+	 * blocking the DMA requests (F4). Power the ADC down instead, as the HAL does, which
+	 * stops the conversion immediately.
+	 */
+	LL_ADC_Disable(adc);
+	while (LL_ADC_IsEnabled(adc) == 1UL) {
+	}
+#else
+	LL_ADC_REG_StopConversion(adc);
+	while (LL_ADC_REG_IsConversionOngoing(adc) != 0UL) {
+	}
+#endif
+	adc_stm32_set_continuous(adc, false);
+#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc)
+	/* Discard the data converted after the end of the transfer */
+	adc_stm32_disable_dma_transfer(adc);
+	(void)LL_ADC_REG_ReadConversionData32(adc);
+	LL_ADC_ClearFlag_EOS(adc);
+#else
+	/*
+	 * Conversions completed after the last DMA request set the overrun flag. An overrun
+	 * during the transfer blocks the DMA requests, so it cannot reach this point.
+	 */
+	LL_ADC_ClearFlag_OVR(adc);
+#endif
+#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc) || DT_HAS_COMPAT_STATUS_OKAY(st_stm32f4_adc)
+	/*
+	 * Power the ADC up again, which does not start a conversion as ADON was cleared. It
+	 * stabilizes long before the next read starts a conversion.
+	 */
+	LL_ADC_Enable(adc);
+#endif
+}
+
+static int adc_stm32_dma_start(const struct device *dev, void *buffer, size_t sample_count)
 {
 	const struct adc_sub_stm32_cfg *config = dev->config;
 	ADC_TypeDef *adc = config->base;
@@ -741,7 +822,7 @@ static int adc_stm32_dma_start(const struct device *dev,
 	blk_cfg = &dma->dma_blk_cfg;
 
 	/* Prepare the block_size */
-	blk_cfg->block_size = channel_count * dma->dma_cfg.source_data_size;
+	blk_cfg->block_size = sample_count * dma->dma_cfg.source_data_size;
 
 	/* Source and destination */
 	blk_cfg->source_address = (uint32_t)LL_ADC_DMA_GetRegAddr(adc, LL_ADC_DMA_REG_REGULAR_DATA);
@@ -1339,14 +1420,15 @@ static void dma_callback(const struct device *dev, void *user_data,
 {
 	/* user_data directly holds the adc device */
 	struct adc_sub_stm32_data *data = user_data;
-#if !DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc) /* Avoid unused variables */
 	const struct adc_sub_stm32_cfg *config = data->dev->config;
 	ADC_TypeDef *adc = config->base;
-#endif /* !DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc) */
 
 	LOG_DBG("dma callback");
 
 	if (channel == data->dma.channel) {
+		if (data->dma_burst) {
+			adc_stm32_dma_burst_stop(adc);
+		}
 #if !DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc)
 		if (LL_ADC_IsActiveFlag_OVR(adc)) {
 			LL_ADC_ClearFlag_OVR(adc);
@@ -1354,7 +1436,10 @@ static void dma_callback(const struct device *dev, void *user_data,
 				"increase prescaler value or increase sampling times.");
 		}
 #endif /* !DT_HAS_COMPAT_STATUS_OKAY(st_stm32f1_adc) */
-		if (status >= 0) {
+		if ((status >= 0) && data->dma_burst) {
+			dma_stop(data->dma.dma_dev, data->dma.channel);
+			adc_context_complete(&data->ctx, 0);
+		} else if (status >= 0) {
 			data->samples_count = data->channel_count;
 			data->buffer += data->channel_count;
 			/* Stop the DMA engine, only to start it again when the callback returns
@@ -1895,6 +1980,10 @@ static int start_read(const struct device *dev, const struct adc_sequence *seque
 		return err;
 	}
 
+#ifdef CONFIG_ADC_STM32_DMA
+	data->dma_burst = adc_stm32_dma_burst_possible(dev, sequence, data->channel_count);
+#endif /* CONFIG_ADC_STM32_DMA */
+
 	/*
 	 * Make sure the ADC is enabled as it might have been disabled earlier
 	 * to set the resolution, to set the oversampling or to perform the
@@ -1954,11 +2043,18 @@ static void adc_context_start_sampling(struct adc_context *ctx)
 	data->repeat_buffer = data->buffer;
 
 #ifdef CONFIG_ADC_STM32_DMA
+	size_t sample_count = data->channel_count;
+
+	if (data->dma_burst) {
+		sample_count *= 1U + (size_t)ctx->options.extra_samplings;
+	}
+
 #if DT_HAS_COMPAT_STATUS_OKAY(st_stm32f4_adc)
 	/* Make sure DMA bit of ADC register CR2 is set to 0 before starting a DMA transfer */
 	adc_stm32_disable_dma_transfer(adc);
 #endif
-	adc_stm32_dma_start(dev, data->buffer, data->channel_count);
+	adc_stm32_dma_start(dev, data->buffer, sample_count);
+	adc_stm32_set_continuous(adc, data->dma_burst);
 #endif
 	adc_stm32_start_conversion(dev);
 }
